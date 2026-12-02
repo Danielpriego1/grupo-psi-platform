@@ -1,4 +1,3 @@
-import { sendLovableEmail } from 'npm:@lovable.dev/email-js'
 import { createClient } from 'npm:@supabase/supabase-js@2'
 
 const MAX_RETRIES = 5
@@ -21,9 +20,55 @@ function isRateLimited(error: unknown): boolean {
 // Move straight to DLQ.
 function isForbidden(error: unknown): boolean {
   if (error && typeof error === 'object' && 'status' in error) {
-    return (error as { status: number }).status === 403
+    const status = (error as { status: number }).status
+    return status === 401 || status === 403
   }
-  return error instanceof Error && error.message.includes('403')
+  return error instanceof Error && /\\b(401|403)\\b/.test(error.message)
+}
+
+// Send through Resend's official REST API. The Idempotency-Key header
+// protects retries from creating duplicate messages (Resend retains keys for 24h).
+async function sendResendEmail(
+  apiKey: string,
+  from: string,
+  payload: Record<string, unknown>
+): Promise<{ id: string }> {
+  const idempotencyKey = String(payload.idempotency_key || payload.message_id || '')
+  if (!idempotencyKey || idempotencyKey.length > 256) {
+    throw new Error('Missing or invalid Resend idempotency key')
+  }
+
+  const response = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      'Idempotency-Key': idempotencyKey,
+    },
+    body: JSON.stringify({
+      from,
+      to: [String(payload.to)],
+      subject: String(payload.subject ?? ''),
+      html: String(payload.html ?? ''),
+      text: String(payload.text ?? ''),
+    }),
+  })
+
+  const responseBody = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    const error = new Error(
+      responseBody?.message || responseBody?.name || `Resend API error (${response.status})`
+    ) as Error & { status: number; retryAfterSeconds?: number | null }
+    error.status = response.status
+    const retryAfter = response.headers.get('retry-after')
+    error.retryAfterSeconds = retryAfter ? Number(retryAfter) || 60 : 60
+    throw error
+  }
+
+  if (!responseBody?.id || typeof responseBody.id !== 'string') {
+    throw new Error('Resend API returned success without an email ID')
+  }
+  return { id: responseBody.id }
 }
 
 // Extract Retry-After seconds from a structured EmailAPIError, or default to 60s.
@@ -79,11 +124,12 @@ async function moveToDlq(
 }
 
 Deno.serve(async (req) => {
-  const apiKey = Deno.env.get('LOVABLE_API_KEY')
+  const apiKey = Deno.env.get('RESEND_API_KEY')
+  const fromEmail = Deno.env.get('RESEND_FROM_EMAIL')
   const supabaseUrl = Deno.env.get('SUPABASE_URL')
   const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
 
-  if (!apiKey || !supabaseUrl || !supabaseServiceKey) {
+  if (!apiKey || !fromEmail || !supabaseUrl || !supabaseServiceKey) {
     console.error('Missing required environment variables')
     return new Response(
       JSON.stringify({ error: 'Server configuration error' }),
@@ -249,26 +295,7 @@ Deno.serve(async (req) => {
       }
 
       try {
-        await sendLovableEmail(
-          {
-            run_id: payload.run_id,
-            to: payload.to,
-            from: payload.from,
-            sender_domain: payload.sender_domain,
-            subject: payload.subject,
-            html: payload.html,
-            text: payload.text,
-            purpose: payload.purpose,
-            label: payload.label,
-            idempotency_key: payload.idempotency_key,
-            unsubscribe_token: payload.unsubscribe_token,
-            message_id: payload.message_id,
-          },
-          // sendUrl is optional — when LOVABLE_SEND_URL is not set, the library
-          // falls back to the default Lovable API endpoint (https://api.lovable.dev).
-          // Set LOVABLE_SEND_URL as a Supabase secret to override (e.g. for local dev).
-          { apiKey, sendUrl: Deno.env.get('LOVABLE_SEND_URL') }
-        )
+        await sendResendEmail(apiKey, fromEmail, payload)
 
         // Log success
         await supabase.from('email_send_log').insert({
