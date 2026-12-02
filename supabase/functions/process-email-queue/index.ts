@@ -22,7 +22,7 @@ function isForbidden(error: unknown): boolean {
     const status = (error as { status: number }).status
     return status === 401 || status === 403
   }
-  return error instanceof Error && /\\b(401|403)\\b/.test(error.message)
+  return error instanceof Error && /\b(401|403)\b/.test(error.message)
 }
 
 // Send through Resend's official REST API. The Idempotency-Key header
